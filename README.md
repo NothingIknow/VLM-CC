@@ -23,6 +23,11 @@ the residual cast vanishes, following the "white-balance first, adjust later" st
 predict direction → update illuminant → apply white balance → re-evaluate → … (until converged)
 ```
 
+<p align="center">
+  <img src="assets/demo/iterative_wb_intel_tau.gif" width="100%" alt="Iterative white-balancing visualization">
+</p>
+<p align="center"><em>Visualization of the iterative white-balancing process.</em></p>
+
 This VLM-based, evaluation-driven formulation transfers across cameras, reaching or
 surpassing prior cross-camera results on the standard benchmarks. The method is implemented as a
 LoRA fine-tune on top of **Qwen2.5-VL** (or the lightweight **InternVL3.5-1B**), built on
