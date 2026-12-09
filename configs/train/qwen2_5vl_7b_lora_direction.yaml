@@ -1,0 +1,59 @@
+### VLM-CC training: Qwen2.5-VL-7B LoRA, color-cast direction task.
+### Leave-one-out example: train on NUS-8 + Cube+ + Inter-tau, evaluate zero-shot on Gehler.
+### Prerequisites (see README "Training"):
+###   1. scripts/train/build_linear_cache.py  (one per dataset)
+###   2. scripts/train/build_train_dataset.py (one per dataset -> data/*.json + dataset_info.json)
+
+### model
+model_name_or_path: Qwen/Qwen2.5-VL-7B-Instruct
+image_max_pixels: 400000  # keep > 512x768; if the online-synthesized image is ever resized
+                          # below this, the float32 path silently falls back to 8-bit
+video_max_pixels: 16384
+trust_remote_code: true
+
+### method
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_rank: 8
+lora_target: all
+
+### dataset (names created by build_train_dataset.py --name ...)
+dataset: nus8_train, cubeplus_train, intertau_train
+### color-prior variant: build the datasets with --use_color_prior and use those names instead
+# dataset: nus8_train_prior, cubeplus_train_prior, intertau_train_prior
+dataset_dir: data
+template: qwen2_vl
+cutoff_len: 2048
+overwrite_cache: true
+preprocessing_num_workers: 16
+dataloader_num_workers: 8
+### Optional: persist the tokenized dataset for fast restarts (ccaug stores token ids
+### only, images are synthesized at train time). WARNING: when tokenized_path exists,
+### it is loaded as-is and the `dataset:` field is IGNORED — delete the directory
+### after any change to the training JSONs, prompt, or cutoff_len.
+# overwrite_cache: false
+# tokenized_path: /path/to/ccaug_cache/tokenized/nus-cube-inter_qwen
+
+### output
+output_dir: saves/nus-cube-inter_qwen2.5vl-7b/lora/sft
+logging_steps: 10
+save_steps: 200
+plot_loss: true
+overwrite_output_dir: false
+save_only_model: false
+report_to: none
+
+### train — effective batch 512 (32 x 16), fp32 to preserve full image precision
+per_device_train_batch_size: 32
+gradient_accumulation_steps: 16
+learning_rate: 4.0e-4
+num_train_epochs: 2
+lr_scheduler_type: cosine
+warmup_ratio: 0.1
+bf16: false  # fp32: bf16 mantissa (8 bits) would destroy the 16-bit color precision
+ddp_timeout: 180000000
+resume_from_checkpoint: null
+freeze_multi_modal_projector: false
+freeze_vision_tower: false
+freeze_language_model: false

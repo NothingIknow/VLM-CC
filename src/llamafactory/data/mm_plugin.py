@@ -293,7 +293,16 @@ class MMPluginMixin:
 
         results = []
         for image in images:
-            if isinstance(image, (str, BinaryIO)):
+            if isinstance(image, str) and image.startswith("ccaug://"):
+                # ccaug online augmentation: synthesize a float32 sRGB image from the
+                # linear cache (no pre-rendered PNG on disk), then follow the same
+                # _float32_data precision-preserving path as load_image_preserve_precision.
+                from .ccaug import synthesize_from_spec
+
+                img_float = synthesize_from_spec(image)
+                image = Image.fromarray((img_float * 255).astype(np.uint8))
+                image._float32_data = img_float
+            elif isinstance(image, (str, BinaryIO)):
                 image = load_image_preserve_precision(image)
                 # image = Image.open(image)
 

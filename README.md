@@ -8,6 +8,8 @@
 [![arXiv](https://img.shields.io/badge/arXiv-2605.19613-b31b1b)](https://arxiv.org/abs/2605.19613)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green)](LICENSE)
 
+> 🔥 **New Work (AAAI 2027):** Check out our follow-up work [**CACM**](https://github.com/NothingIknow/CACM), accepted to **AAAI 2027**, which introduces a **camera-agnostic** framework for color constancy with stronger accuracy and efficiency!
+
 ---
 
 ## 1. 📖 Overview
@@ -34,9 +36,11 @@ LoRA fine-tune on top of **Qwen2.5-VL** (or the lightweight **InternVL3.5-1B**),
 [LLaMA-Factory](https://github.com/hiyouga/LLaMA-Factory) with a 16-bit image-precision patch
 (`src/llamafactory/data/mm_plugin.py`) that preserves RAW/sRGB precision through the pipeline.
 
-> **Note.** This repository first provides a **simplified evaluation pipeline** (without the
-> color prior) for ease of reproduction; it already achieves accuracy close to the numbers
-> reported in the paper, and the full pipeline will follow. The full VLM-CC (Qwen2.5-VL-7B) is
+> **Note.** The default pipeline is the **simplified variant** (without the color prior) for
+> ease of reproduction; it already achieves accuracy close to the numbers reported in the
+> paper. The full two-step architecture with **color priors** is available behind the
+> `--use_color_prior` flag in both training and evaluation (see §6.3). The released adapters
+> are trained without priors. The full VLM-CC (Qwen2.5-VL-7B) is
 > computationally heavy, whereas the **lightweight InternVL3.5-1B variant requires only about
 > 3.0 GB of GPU memory** (see [§5.3 Limited GPU memory](#53-limited-gpu-memory)).
 
@@ -131,6 +135,7 @@ Each image's outputs are written under `outputs/eval/`: the prediction `results_
 | `--save-final` | | off | Save final smoothed PNG |
 | | `--start_angle` / `--end_angle` / `--angle_reduction_factor` | `5` / `0.1` / `0.5` | Rotation schedule |
 | | `--img_size` | `256` | Resize for the WB pipeline |
+| | `--gehler_gt_mat` | `None` | Path to `gehler_gt_aligned.mat` for masking Gehler color checkers |
 </details>
 
 <details>
@@ -158,12 +163,22 @@ CUDA_VISIBLE_DEVICES=0 python scripts/eval/direction_iteration.py \
     --lora models/nus-cube-inter_qwen2.5vl-7b \
     --base Qwen/Qwen2.5-VL-7B-Instruct \
     --input /path/to/Gehler/test \
+    --gehler_gt_mat /path/to/Gehler/gehler_gt_aligned.mat \
     --output outputs/eval/gehler \
     --img_size 512 --iters 30
 ```
 
 Per-image predictions are written under `outputs/eval/gehler/`. The camera type (for
 calibration and the CCM) is auto-detected from the filenames.
+
+**Color prior (`--use_color_prior`).** For adapters trained on color-prior data (§6.3), add
+`--use_color_prior` to run the full two-step architecture: a pretrained (no-adapter) copy of
+the base model first lists color anchors in the scene (objects with known colors under neutral
+light), the anchors are injected into the cast prompt, and they are re-extracted from the
+current image every `--reflection_every` N cast predictions (default 5; `0` = extract once).
+Prior extraction records are stored in each image's `results_*.json` (`prior_history`).
+Note this loads a second copy of the base model (~2× GPU memory). The released adapters are
+trained **without** priors — evaluate them without the flag.
 
 ### 5.3 Limited GPU memory
 
@@ -182,7 +197,94 @@ CUDA_VISIBLE_DEVICES=0 python scripts/eval/direction_iteration.py \
 Options that reduce memory usage, in order of impact: `--dtype bfloat16` (halves the 7B from
 ~34 GB to ~17 GB), the InternVL3.5-1B model (~3 GB), and a smaller `--img_size` (e.g. `256`).
 
-## 6. 🙏 Acknowledgements
+## 6. 🏋️ Training
+
+Training uses **online white-balance-cast augmentation** ("ccaug"): instead of pre-rendering
+hundreds of thousands of augmented 16-bit PNGs to disk, each raw image is preprocessed **once**
+into a float32 linear-RGB cache, and every augmented view is synthesized on the fly inside the
+data pipeline (`src/llamafactory/data/ccaug.py`). A training sample's image field is a virtual
+spec — `ccaug://{npy}?illum={r},{g},{b}` — that `mm_plugin` turns into a float32 sRGB image at
+batch time. This keeps the full 16-bit-and-beyond precision end to end (fp32, `do_rescale=False`)
+and saves terabytes of disk (the numerics match the offline 16-bit PNG pipeline to ~2e-5 per pixel,
+the uint16 half-step quantization).
+
+### 6.1 Build the linear cache (once per dataset)
+
+```bash
+python scripts/train/build_linear_cache.py --dataset nus8     --dataset_root /path/to/NUS-8     --out_root /path/to/ccaug_cache
+python scripts/train/build_linear_cache.py --dataset cubeplus --dataset_root /path/to/Cube+     --out_root /path/to/ccaug_cache
+python scripts/train/build_linear_cache.py --dataset intertau --dataset_root /path/to/inter-tau --out_root /path/to/ccaug_cache
+```
+
+This applies black-level correction, saturation clipping, color-chart masking, and a short-side
+resize to 512, then stores `{image}.npy` (float32 linear RGB) plus `{image}.meta.json`
+(GT illuminant, camera CCM). Expected raw-dataset layouts are documented in the script docstring
+(`gehler` is also supported for other leave-one-out splits).
+
+### 6.2 Build the training JSONs
+
+```bash
+python scripts/train/build_train_dataset.py --cache_dir /path/to/ccaug_cache/nus8     --name nus8_train
+python scripts/train/build_train_dataset.py --cache_dir /path/to/ccaug_cache/cubeplus --name cubeplus_train
+python scripts/train/build_train_dataset.py --cache_dir /path/to/ccaug_cache/intertau --name intertau_train
+```
+
+For every source image this samples one residual illuminant per angular error in the schedule
+(0.1°–3.4° step 0.1, 3.5°–9.5° step 0.3, 10°–17.5° step 0.5 → 71 samples/image), labels it by the
+dominant channel (Red/Green/Blue), and writes `data/{name}.json` with ccaug specs. The dataset is
+registered in `data/dataset_info.json` automatically. The prompt is identical to the one used at
+inference.
+
+### 6.3 Optional: color priors (`--use_color_prior`)
+
+The full two-step VLM-CC architecture additionally injects **color priors** — objects in the
+scene whose color under neutral light is known (asphalt, foliage, paper, signage, …) — into the
+cast-direction prompt. To train the prior variant, first extract priors for each cached source
+image with the pretrained (no-adapter) base model:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/train/extract_priors.py \
+    --cache_dir /path/to/ccaug_cache/nus8 \
+    --out_dir   /path/to/ccaug_cache/priors/nus8
+# repeat for cubeplus / intertau; shard across GPUs with --shard/--num_shards
+```
+
+then build the training JSONs with the priors injected (the prompt is otherwise identical to
+the baseline, so the prior block is the only difference between the two variants):
+
+```bash
+python scripts/train/build_train_dataset.py \
+    --cache_dir /path/to/ccaug_cache/nus8 --name nus8_train_prior \
+    --use_color_prior --prior_dir /path/to/ccaug_cache/priors/nus8
+```
+
+and point the `dataset:` line of the training YAML at the `*_prior` names (a commented line is
+already in place). At evaluation time, pass `--use_color_prior` to
+`scripts/eval/direction_iteration.py` (see §5.2) — a model trained **with** priors should be
+evaluated **with** `--use_color_prior`, and vice versa.
+
+### 6.4 Launch LoRA fine-tuning
+
+```bash
+CUDA_VISIBLE_DEVICES=0 llamafactory-cli train configs/train/qwen2_5vl_7b_lora_direction.yaml
+# lightweight: configs/train/internvl3_5_1b_lora_direction.yaml
+```
+
+The provided configs reproduce the paper's setup (LoRA rank 8 on all layers, lr 4e-4, cosine schedule,
+2 epochs / effective batch 512 for Qwen2.5-VL-7B; 4 epochs / effective batch 800 for InternVL3.5-1B). After training,
+point `--lora` of `scripts/eval/direction_iteration.py` at
+`saves/.../lora/sft/checkpoint-<last>` to evaluate on the held-out benchmark (§5.2).
+
+> **Precision notes.**
+> - Keep `bf16: false`: training in fp32 is what preserves the high-bit-depth color signal —
+>   bf16's 8-bit mantissa would quantize it away.
+> - The cached images are 512×768 = 393,216 px < `image_max_pixels: 400000`, so the resize path
+>   never triggers and the float32 data survives the whole pipeline. If you enlarge the source
+>   cache or lower `image_max_pixels`, a triggered resize silently falls back to 8-bit.
+> - If you enable the optional `tokenized_path` cache in the YAML, delete that directory whenever
+>   you regenerate the training JSONs — otherwise the stale tokenized data is loaded silently.
+
+## 7. 🙏 Acknowledgements
 
 Built on [LLaMA-Factory](https://github.com/hiyouga/LLaMA-Factory) (the training/inference
 framework; the only modification is the 16-bit `mm_plugin` patch). We also thank the authors of
@@ -190,7 +292,7 @@ framework; the only modification is the 16-bit `mm_plugin` patch). We also thank
 inspired parts of this project. We thank the authors of the NUS-8, Cube+, Inter-tau, and Gehler
 ColorChecker datasets.
 
-## 7. 📚 Citation
+## 8. 📚 Citation
 
 ```bibtex
 @InProceedings{Li_2026_CVPR,
@@ -203,7 +305,7 @@ ColorChecker datasets.
 }
 ```
 
-## 8. 📄 License
+## 9. 📄 License
 
 Apache-2.0, inherited from [LLaMA-Factory](https://github.com/hiyouga/LLaMA-Factory). The VLM-CC
 additions (16-bit `mm_plugin` patch, direction/iteration eval, configs) are released under the

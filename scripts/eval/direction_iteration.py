@@ -24,7 +24,9 @@ from tqdm import tqdm
 VLM_CC_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(VLM_CC_ROOT / "src"))
 sys.path.insert(0, str(VLM_CC_ROOT / "visualization" / "color_space"))
+sys.path.insert(0, str(VLM_CC_ROOT / "scripts" / "common"))
 
+from color_prior import PRIOR_EXTRACTION_PROMPT, build_prior_prompt, parse_priors
 from llamafactory.chat import ChatModel
 from visualize_trace import visualize_trace
 
@@ -66,8 +68,6 @@ MATRIX_CANDIDATES = (
     VLM_CC_ROOT / "assets" / "cam2srgb_matrices.json",
 )
 VALID_CAMERAS = set(NUS8_CAMERAS) | set(GEHLER_CALIB.keys()) | {"Canon_EOS_550D"}
-GEHLER_GT_MAT = "/mnt/disk3/shuwei/Gehler/gehler_gt_aligned.mat"
-CUBEPLUS_GT_MAT = "/mnt/disk3/shuwei/Cube+/gt_file/ground_truth.mat"
 
 
 def angular_error(pred: np.ndarray, gt: np.ndarray) -> float:
@@ -196,6 +196,10 @@ class DirectionTester:
         matrix_file: Optional[str] = None,
         infer_dtype: str = "float32",
         template: Optional[str] = None,
+        use_color_prior: bool = False,
+        reflection_every: int = 5,
+        prior_max_retries: int = 2,
+        gehler_gt_mat: Optional[str] = None,
     ) -> None:
         self.model_path = model_path
         self.base_model = base_model or "Qwen/Qwen2.5-VL-7B-Instruct"
@@ -208,6 +212,24 @@ class DirectionTester:
         self.chat_model: Optional[ChatModel] = None
         self._rgb_cam_cache: Dict[str, np.ndarray] = {}
         self._timer: Optional[StepTimer] = None
+        # Color prior (two-step architecture): a pretrained no-adapter copy of the
+        # base model extracts color anchors that are injected into the cast prompt.
+        self.use_color_prior = use_color_prior
+        self.reflection_every = reflection_every
+        self.prior_max_retries = prior_max_retries
+        self.prior_model: Optional[ChatModel] = None
+        self._current_priors: Optional[list] = None
+        self._prior_history: List[Dict] = []
+        self._cast_call_count = 0
+        self._prior_time_sec = 0.0
+        self._gehler_cc: Dict[str, np.ndarray] = {}
+        if gehler_gt_mat:
+            import scipy.io
+            mat = scipy.io.loadmat(gehler_gt_mat)
+            self._gehler_cc = {
+                str(n[0]): np.asarray(mat["cc_coords"][i], dtype=np.float32)
+                for i, n in enumerate(mat["filenames"].flatten())
+            }
 
     def _resolve_matrix_file(self, override: Optional[str]) -> str:
         if override and os.path.exists(override):
@@ -270,7 +292,11 @@ class DirectionTester:
 
         if camera in GEHLER_CALIB:
             dark_val, sat_val = GEHLER_CALIB[camera]
-            return _as_vector3(dark_val), _as_vector3(sat_val), None, camera
+            fname = os.path.basename(image_path)
+            cc = self._gehler_cc.get(fname)
+            if cc is None:
+                cc = self._gehler_cc.get(fname.lower())
+            return _as_vector3(dark_val), _as_vector3(sat_val), cc, camera
 
         if camera == "Canon_EOS_550D":
             return CUBEPLUS_DARK.copy(), CUBEPLUS_SAT.copy(), CUBEPLUS_CC.copy(), camera
@@ -351,10 +377,37 @@ class DirectionTester:
                 args["adapter_name_or_path"] = self.model_path
                 args["finetuning_type"] = "lora"
             self.chat_model = ChatModel(args)
+            if self.use_color_prior:
+                # Pretrained copy of the base model (no adapter) for prior extraction.
+                prior_args = {k: v for k, v in args.items()
+                              if k not in ("adapter_name_or_path", "finetuning_type")}
+                self.prior_model = ChatModel(prior_args)
+                logger.info("Color-prior model loaded (pretrained, no adapter)")
             return True
         except Exception as exc:
             logger.error("Model load failed: %s", exc)
             return False
+
+    def extract_priors(self, image: Image.Image, stage: str) -> list:
+        """Ask the pretrained model for color anchors in the current image."""
+        t0 = time.perf_counter()
+        priors, response = [], ""
+        for _ in range(self.prior_max_retries + 1):
+            resp = self.prior_model.chat(
+                [{"role": "user", "content": PRIOR_EXTRACTION_PROMPT}], images=[image])
+            response = resp[0].response_text.strip()
+            priors = parse_priors(response)
+            if len(priors) >= 2:
+                break
+        self._prior_time_sec += time.perf_counter() - t0
+        self._prior_history.append({
+            "stage": stage,
+            "cast_call_index": self._cast_call_count,
+            "priors": priors,
+            "raw_response": response,
+        })
+        logger.info("[prior/%s] extracted %d color prior(s)", stage, len(priors))
+        return priors
 
     def predict(self, image: Union[str, Image.Image]) -> str:
         if self.chat_model is None:
@@ -362,8 +415,21 @@ class DirectionTester:
         if isinstance(image, str):
             with self._timer_block("predict_prep"):
                 image = self._pil_from_path(image)
+
+        prompt = PROMPT
+        if self.use_color_prior:
+            # First cast call extracts the initial priors; afterwards, re-extract
+            # (reflection) from the current image every `reflection_every` calls.
+            if self._current_priors is None:
+                self._current_priors = self.extract_priors(image, stage="initial")
+            elif (self.reflection_every > 0
+                  and self._cast_call_count % self.reflection_every == 0):
+                self._current_priors = self.extract_priors(image, stage="reflection")
+            self._cast_call_count += 1
+            prompt = build_prior_prompt(self._current_priors, with_image_token=False)
+
         with self._timer_block("predict"):
-            response = self.chat_model.chat([{"role": "user", "content": PROMPT}], images=[image])
+            response = self.chat_model.chat([{"role": "user", "content": prompt}], images=[image])
         return response[0].response_text.strip()
 
     @contextmanager
@@ -430,6 +496,19 @@ class DirectionTester:
         timer = StepTimer(enabled=profile_timing)
         self._timer = timer
         t_total = time.perf_counter()
+        # Reset per-image color-prior state.
+        self._current_priors = None
+        self._prior_history = []
+        self._cast_call_count = 0
+        self._prior_time_sec = 0.0
+        self._gehler_cc: Dict[str, np.ndarray] = {}
+        if gehler_gt_mat:
+            import scipy.io
+            mat = scipy.io.loadmat(gehler_gt_mat)
+            self._gehler_cc = {
+                str(n[0]): np.asarray(mat["cc_coords"][i], dtype=np.float32)
+                for i, n in enumerate(mat["filenames"].flatten())
+            }
         try:
             with timer.block("setup"):
                 os.makedirs(output_dir, exist_ok=True)
@@ -527,6 +606,10 @@ class DirectionTester:
                 results["convergence_iteration"] = len(results["iterations"]) if unlimited else max_iterations
                 if angle_halved_at is not None:
                     results["angle_halved_at_iteration"] = angle_halved_at
+
+            if self.use_color_prior:
+                results["prior_history"] = self._prior_history
+                results["prior_time_sec"] = round(self._prior_time_sec, 4)
 
             with timer.block("save"):
                 if save_final_image and "final_smoothed_illum" in results:
@@ -627,6 +710,7 @@ class DirectionTester:
 
     def cleanup(self) -> None:
         self.chat_model = None
+        self.prior_model = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -695,6 +779,21 @@ def build_parser() -> argparse.ArgumentParser:
     algo.add_argument("--img_size", type=int, default=256)
     algo.add_argument("--cam", "--camera", dest="camera", default=None,
                       help="Override auto-detected camera type")
+    algo.add_argument("--gehler_gt_mat", default=None,
+                      help="Path to gehler_gt_aligned.mat for masking Gehler color checkers")
+
+    prior = parser.add_argument_group("color prior")
+    prior.add_argument(
+        "--prior", "--use_color_prior",
+        dest="use_color_prior", action="store_true",
+        help="Two-step architecture: a pretrained (no-adapter) copy of the base model "
+             "extracts color priors that are injected into the cast prompt. Use with an "
+             "adapter trained on --use_color_prior data (~2x GPU memory: two model copies)",
+    )
+    prior.add_argument(
+        "--reflection_every", type=int, default=5,
+        help="Re-extract priors from the current image every N cast predictions; 0 = extract once",
+    )
 
     runtime = parser.add_argument_group("runtime")
     runtime.add_argument(
@@ -740,6 +839,9 @@ def main() -> None:
         base_model=args.base_model,
         matrix_file=args.matrix_file or str(VLM_CC_ROOT / "data" / "matrices.json"),
         infer_dtype=args.infer_dtype,
+        use_color_prior=args.use_color_prior,
+        reflection_every=args.reflection_every,
+        gehler_gt_mat=args.gehler_gt_mat,
     )
     try:
         if not tester.load_model():
